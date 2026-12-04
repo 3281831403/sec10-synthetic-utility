@@ -1,9 +1,34 @@
 """Synthetic data utility review: table intake, column profiles, distribution
 distance, quasi identifier coverage and the review stage machine.
 
-A table is comma separated text whose first line names the columns.  A review
-walks ``ingest -> schema -> profile -> distance -> coverage -> verdict`` and
-stops at the first failing stage while keeping the markers already decided.
+A table is comma separated text whose first line names the columns.  Cell
+values are trimmed; an empty cell is a missing value, not a value of its own.
+A review walks ``ingest -> schema -> profile -> distance -> coverage ->
+verdict`` one stage at a time and stops at the first failing stage while
+keeping only the markers already decided.
+
+Spec highlights:
+
+* headers fold to lowercase before validation; names are 1-16 characters,
+  start with a lowercase letter and contain only lowercase letters, digits
+  and underscores; duplicate names invalidate the table;
+* 1-8 columns, 1-64 data rows, every row exactly as wide as the header,
+  trimmed cell length at most 24, printable ASCII only, no commas, and
+  identical rows invalidate the table;
+* empty cells are missing: they are allowed, but never counted as a value
+  category;
+* a column profile counts only non-empty values, reports missing separately,
+  counts distinct non-empty values and breaks ties for the most common value
+  with the lexicographically smaller one;
+* a distribution normalises over non-empty values only, so the shares sum to
+  one; an entirely empty column is rejected;
+* the distance is half the sum over the union of both supports, so values
+  unique to either side count and the result is symmetric and within 0..1;
+* coverage is the smallest real support count over synthetic rows for the
+  same combination, with missing counting as its own category;
+* the policy distance and missing caps are closed 0..100 ranges and its
+  column set holds 1-8 distinct names;
+* missing and distance ratios are floored to whole percentages.
 """
 
 from __future__ import annotations
@@ -44,38 +69,53 @@ def _name(value):
     head = value[0]
     if not ("a" <= head <= "z"):
         raise ValueError(ERROR)
-    if any(not ("a" <= char <= "z" or "0" <= char <= "9" or char == "_") for char in value):
+    if any(
+        not ("a" <= char <= "z" or "0" <= char <= "9" or char == "_")
+        for char in value
+    ):
         raise ValueError(ERROR)
     return value
+
+
+def _table_lines(value):
+    """Split a table into non-empty-bounded lines, keeping interior blanks."""
+    raw = value.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    while raw and not raw[0].strip():
+        raw.pop(0)
+    while raw and not raw[-1].strip():
+        raw.pop()
+    return [line.strip() for line in raw]
 
 
 def parse_table(text):
     """Return the folded column names and the trimmed row tuples."""
     value = _text(text)
-    lines = [line.strip() for line in value.split("\n")]
-    lines = [line for line in lines if line]
+    lines = _table_lines(value)
     if not 2 <= len(lines) <= MAX_ROWS + 1:
         raise ValueError(ERROR)
-    names = [_name(part.strip()) for part in lines[0].split(",")]
+    names = [_name(part.strip().lower()) for part in lines[0].split(",")]
     if not 1 <= len(names) <= MAX_COLUMNS:
+        raise ValueError(ERROR)
+    if len(set(names)) != len(names):
         raise ValueError(ERROR)
     rows = []
     for line in lines[1:]:
         cells = [part.strip() for part in line.split(",")]
-        if len(cells) < len(names):
+        if len(cells) != len(names):
             raise ValueError(ERROR)
         for cell in cells:
-            if not cell:
-                raise ValueError(ERROR)
             if len(cell) > MAX_CELL:
                 raise ValueError(ERROR)
-            if any(ord(char) < 32 or ord(char) > 126 or char == "," for char in cell):
+            if any(
+                ord(char) < 32 or ord(char) > 126 or char == ","
+                for char in cell
+            ):
                 raise ValueError(ERROR)
         row = tuple(cells)
         if row in rows:
             raise ValueError(ERROR)
         rows.append(row)
-    if not rows:
+    if not 1 <= len(rows) <= MAX_ROWS:
         raise ValueError(ERROR)
     return {"columns": tuple(names), "rows": tuple(rows)}
 
@@ -89,7 +129,7 @@ def _column(table, column):
 
 
 def column_profile(table, column):
-    """Return counts, missing, distinct and the most common non empty value."""
+    """Return non-empty count, missing count, distinct count and top value."""
     index = _column(table, column)
     values = [row[index] for row in table["rows"]]
     present = [value for value in values if value]
@@ -101,7 +141,7 @@ def column_profile(table, column):
     if tally:
         top = sorted(tally.items(), key=lambda item: (-item[1], item[0]))[0][0]
     return {
-        "count": len(values),
+        "count": len(present),
         "missing": missing,
         "distinct": len(tally),
         "top": top,
@@ -109,7 +149,7 @@ def column_profile(table, column):
 
 
 def distribution(table, column):
-    """Return the share of every non empty value in one column."""
+    """Return the share of every non-empty value in one column."""
     index = _column(table, column)
     tally = {}
     for row in table["rows"]:
@@ -117,7 +157,7 @@ def distribution(table, column):
         if not value:
             continue
         tally[value] = tally.get(value, 0) + 1
-    total = len(table["rows"])
+    total = sum(tally.values())
     if not total:
         raise ValueError(ERROR)
     return {value: Fraction(count, total) for value, count in tally.items()}
@@ -127,20 +167,23 @@ def total_variation(real, synth, column):
     """Return the total variation distance over the union of both supports."""
     left = distribution(real, column)
     right = distribution(synth, column)
-    keys = set(right)
-    distance = sum(abs(left.get(key, Fraction(0)) - right.get(key, Fraction(0))) for key in keys)
+    keys = set(left) | set(right)
+    distance = sum(
+        abs(left.get(key, Fraction(0)) - right.get(key, Fraction(0)))
+        for key in keys
+    )
     return distance / 2
 
 
 def _cell(value):
-    return value.casefold()
+    return value
 
 
 def coverage(real, synth, columns, k):
     """Return the smallest real support count over the given quasi identifiers."""
     if not isinstance(k, int) or isinstance(k, bool) or not 1 <= k <= MAX_K:
         raise ValueError(ERROR)
-    if not isinstance(columns, (list, tuple)) or not columns:
+    if not isinstance(columns, (list, tuple)) or not 1 <= len(columns) <= MAX_COLUMNS:
         raise ValueError(ERROR)
     for column in columns:
         _column(real, column)
@@ -153,7 +196,7 @@ def coverage(real, synth, columns, k):
     for row in synth["rows"]:
         key = tuple(_cell(row[synth["columns"].index(column)]) for column in columns)
         count = support.get(key, 0)
-        lowest = count if lowest is None else max(lowest, count)
+        lowest = count if lowest is None else min(lowest, count)
     if lowest is None:
         raise ValueError(ERROR)
     return lowest
@@ -166,18 +209,34 @@ def _policy(policy):
     missing_cap = policy.get("missing_cap")
     k = policy.get("k")
     columns = policy.get("columns")
-    if not isinstance(threshold, int) or isinstance(threshold, bool) or not 0 <= threshold < MAX_CAP:
+    if (
+        not isinstance(threshold, int)
+        or isinstance(threshold, bool)
+        or not 0 <= threshold <= MAX_CAP
+    ):
         raise ValueError(ERROR)
-    if not isinstance(missing_cap, int) or isinstance(missing_cap, bool) or not 0 <= missing_cap <= MAX_CAP:
+    if (
+        not isinstance(missing_cap, int)
+        or isinstance(missing_cap, bool)
+        or not 0 <= missing_cap <= MAX_CAP
+    ):
         raise ValueError(ERROR)
     if not isinstance(k, int) or isinstance(k, bool) or not 1 <= k <= MAX_K:
         raise ValueError(ERROR)
-    if not isinstance(columns, (list, tuple)) or not 1 <= len(columns) <= MAX_COLUMNS:
+    if (
+        not isinstance(columns, (list, tuple))
+        or not 1 <= len(columns) <= MAX_COLUMNS
+    ):
         raise ValueError(ERROR)
     cooked = tuple(_name(column) for column in columns)
     if len(set(cooked)) != len(cooked):
         raise ValueError(ERROR)
-    return {"threshold": threshold, "missing_cap": missing_cap, "k": k, "columns": cooked}
+    return {
+        "threshold": threshold,
+        "missing_cap": missing_cap,
+        "k": k,
+        "columns": cooked,
+    }
 
 
 def open_review(real_text, synth_text, policy):
@@ -197,6 +256,16 @@ def open_review(real_text, synth_text, policy):
     }
 
 
+def _missing_percent(table):
+    rows = len(table["rows"])
+    worst = 0
+    for column in table["columns"]:
+        profile = column_profile(table, column)
+        share = (profile["missing"] * 100) // rows
+        worst = max(worst, share)
+    return worst
+
+
 def advance_review(review, stage):
     """Advance a utility review exactly one stage."""
     if not isinstance(review, dict) or review.get("stage") not in STAGES:
@@ -205,7 +274,7 @@ def advance_review(review, stage):
         raise ValueError(ERROR)
     current = STAGES.index(review["stage"])
     target = STAGES.index(stage)
-    if target < current:
+    if target != current + 1:
         raise ValueError(ERROR)
     state = dict(review)
     state["stage"] = stage
@@ -220,12 +289,7 @@ def advance_review(review, stage):
         state["real"] = real
         state["synth"] = synth
     elif stage == "profile":
-        worst = 0
-        for column in state["real"]["columns"]:
-            profile = column_profile(state["real"], column)
-            share = (profile["missing"] * 100) // len(state["real"]["rows"])
-            worst = max(worst, share)
-        state["missing"] = worst
+        state["missing"] = _missing_percent(state["real"])
         if state["missing"] > state["policy"]["missing_cap"]:
             raise ValueError(ERROR)
     elif stage == "distance":
@@ -242,7 +306,10 @@ def advance_review(review, stage):
             raise ValueError(ERROR)
     elif stage == "coverage":
         state["coverage"] = coverage(
-            state["real"], state["synth"], state["policy"]["columns"], state["policy"]["k"]
+            state["real"],
+            state["synth"],
+            state["policy"]["columns"],
+            state["policy"]["k"],
         )
         if state["coverage"] < state["policy"]["k"]:
             raise ValueError(ERROR)
@@ -259,13 +326,16 @@ def advance_review(review, stage):
 
 
 def evaluate(real_text, synth_text, policy):
-    """Walk every stage and return one atomic utility verdict."""
+    """Walk every stage and return one atomic utility verdict.
+
+    Each stage commits its markers only when it succeeds, so a failure keeps
+    just the markers already decided by earlier stages.
+    """
     result = dict(_EMPTY)
     try:
         review = open_review(real_text, synth_text, policy)
     except ValueError:
         return result
-    result["missing"] = 0
     result["stage"] = "schema"
     result["reason"] = "schema_mismatch"
     try:
@@ -284,8 +354,6 @@ def evaluate(real_text, synth_text, policy):
     try:
         review = advance_review(review, "distance")
     except ValueError:
-        result["worst"] = review["worst"]
-        result["distance"] = review["distance"]
         return result
     result["distance"] = review["distance"]
     result["worst"] = review["worst"]
@@ -294,7 +362,6 @@ def evaluate(real_text, synth_text, policy):
     try:
         review = advance_review(review, "coverage")
     except ValueError:
-        result["coverage"] = review["coverage"]
         return result
     result["coverage"] = review["coverage"]
     result["stage"] = "verdict"
@@ -309,6 +376,9 @@ __all__ = [
     "MAX_ROWS",
     "MAX_COLUMNS",
     "MAX_CELL",
+    "MAX_NAME",
+    "MAX_CAP",
+    "MAX_K",
     "parse_table",
     "column_profile",
     "distribution",
